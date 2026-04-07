@@ -5,12 +5,12 @@ use serde_json::json;
 use dotenv::dotenv;
 use std::env;
 use log::{info, error, warn};
-use std::fs::OpenOptions;
-
 
 mod schedule;
 mod google_calendar_client;
 mod lib_course_for_react;
+mod request_handler;
+mod logger;
 
 
 #[derive(Clone)]
@@ -36,27 +36,7 @@ enum Command {
     Courses,
 }
 
-fn setup_logger() -> Result<(), fern::InitError> {
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .append(true)
-        .open("bot.log")?;
 
-    fern::Dispatch::new()
-        .format(move |out, message, _record| {
-            out.finish(format_args!(
-                "[{}] {}",
-                chrono::Utc::now().format("%Y-%m-%d %H:%M:%S"),
-                message
-            ))
-        })
-        .level(log::LevelFilter::Info)
-        .chain(std::io::stdout())
-        .chain(fern::Output::file(file, "\n"))
-        .apply()?;
-    Ok(())
-}
 
 async fn message_handler(bot: Bot, msg: Message, cfg: Arc<Config>) -> ResponseResult<()> {
     if let Some(text) = msg.text() {
@@ -140,46 +120,31 @@ async fn message_handler(bot: Bot, msg: Message, cfg: Arc<Config>) -> ResponseRe
                         tokio::time::sleep(tokio::time::Duration::from_secs(4)).await;
                     }
                 });
-
-                let client = reqwest::Client::new();
-                let promt = format!(
-                    "Данные пользователя:\n{}\n\nОписание вакансии:\n{}\n\n{} Подпись «С уважением, Азиз. GitHub: {}. Сайт: {}»",
-                    cfg.skills, vacancy, cfg.promt_yandexgpt_v3, cfg.github_link, cfg.site_link
-                );
-                let body = json!({
-                    "modelUri": cfg.model,
-                    "messages": [
-                        {"role": "system", "text": "Ты профессиональный HR и карьерный консультант."},
-                        {"role": "user", "text": promt}
-                    ]
-                });
-                let first_20: String = vacancy.chars().take(20).collect();
-                info!("Отправляем запрос к Yandex GPT с промтом: {}", first_20);
-
-                let res = client
-                    .post("https://llm.api.cloud.yandex.net/foundationModels/v1/completion")
-                    .header("Authorization", format!("Api-Key {}", cfg.yandex_api_key))
-                    .json(&body)
-                    .send()
-                    .await?;
+                let response = request_handler::handle_request(
+                    "https://llm.api.cloud.yandex.net/foundationModels/v1/completion",
+                    json!({
+                        "modelUri": cfg.model,
+                        "messages": [
+                            {
+                                "role": "system", 
+                                "text": "Ты профессиональный HR и карьерный консультант."
+                            },
+                            {
+                                "role": "user", 
+                                "text": format!(
+                                    "Данные пользователя:\n{}\n\nОписание вакансии:\n{}\n\n{} Подпись «С уважением, Азиз. GitHub: {}. Сайт: {}»",
+                                    cfg.skills, vacancy, cfg.promt_yandexgpt_v3, cfg.github_link, cfg.site_link
+                                )
+                            }
+                        ]
+                    }),
+                    &format!("Api-Key {}", cfg.yandex_api_key)
+                ).await;
                 typing_task.abort();
-                if res.status().is_success() {
-                    let text_body = res.text().await?;
-                    let json_response: serde_json::Value = match serde_json::from_str(&text_body) {
-                        Ok(v) => v,
-                        Err(_) => {
-                            bot.send_message(msg.chat.id, "Ошибка парсинга JSON").await?;
-                            return Ok(());
-                        }
-                    };
-                    if let Some(generated_text) = json_response["result"]["alternatives"][0]["message"]["text"].as_str() {
-                        bot.send_message(msg.chat.id, generated_text).await?;
-                    } else {
-                        bot.send_message(msg.chat.id, "Ошибка генерации ответа от Yandex GPT").await?;
-                    }
-                } else {
-                    bot.send_message(msg.chat.id, "Ошибка при запросе к Yandex GPT").await?;
-                }
+                bot.send_message(msg.chat.id, match response {
+                    Ok(res) => res["result"]["alternatives"][0]["message"]["text"].as_str().unwrap_or("Нет ответа от AI").to_string(),
+                    Err(e) => format!("Ошибка: {}", e),
+                }).await?;
             }
             Command::Courses => {
                 match lib_course_for_react::read_json_file().map_err(|e| e.to_string()) {
@@ -291,7 +256,6 @@ async fn callback_handler(bot: Bot, q: CallbackQuery, cfg: Arc<Config>) -> Respo
                 }
             });
 
-            let client = reqwest::Client::new();
             let chars: Vec<char> = transcript.chars().collect();
             let total_chunks = (chars.len() + 2999) / 3000;
 
@@ -305,56 +269,40 @@ async fn callback_handler(bot: Bot, q: CallbackQuery, cfg: Arc<Config>) -> Respo
 
                 prompt_text.push_str("\n\nСделай 2 части ответа в простом текстовом формате:\n\nЧАСТЬ 1 — ПОНЯТНЫЙ ПЕРЕВОД:\nПереведи текст на русский язык, сохраняй технические термины (английский + русский), упрощай предложения, добавляй пояснения в скобках, сохраняй структуру абзацев и списков.\n\nЧАСТЬ 2 — ВЫЖИМКА:\n1. Главная идея урока (1-2 предложения)\n2. Ключевые понятия (до 5 пунктов)\n3. Что важно запомнить (самое критичное)\n4. Тип урока: теория или практика");
 
-                let body = json!({
-                    "modelUri": cfg.model,
-                    "messages": [
-                        {
-                            "role": "system",
-                            "text": "Ты — опытный преподаватель курса по React.js. Твоя задача — помочь студенту понять материал. Объясняй простым языком, приводи аналогии, выделяй самое важное."
-                        },
-                        {
-                            "role": "user", 
-                            "text": prompt_text
-                        }
-                    ]
-                });
+                let response = request_handler::handle_request(
+                    "https://llm.api.cloud.yandex.net/foundationModels/v1/completion",
+                    json!({
+                        "modelUri": cfg.model,
+                        "messages": [
+                            {
+                                "role": "system", 
+                                "text": "Ты — опытный преподаватель курса по React.js. Твоя задача — помочь студенту понять материал. Объясняй простым языком, приводи аналогии, выделяй самое важное."
+                            },
+                            {
+                                "role": "user", 
+                                "text": prompt_text
+                            }
+                        ]
+                    }),
+                    &format!("Api-Key {}", cfg.yandex_api_key)
+                ).await;
 
-                let res = client
-                    .post("https://llm.api.cloud.yandex.net/foundationModels/v1/completion")
-                    .header("Authorization", format!("Api-Key {}", cfg.yandex_api_key))
-                    .json(&body)
-                    .send()
-                    .await?;
-
-                if res.status().is_success() {
-                    let text_body = res.text().await?;
-                    let json_response: serde_json::Value = match serde_json::from_str(&text_body) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            error!("Ошибка парсинга JSON: {}. Ответ: {}", e, &text_body[..text_body.len().min(200)]);
-                            bot.send_message(chat_id, format!("Ошибка парсинга ответа от AI: {}", e))
-                            .await?;
-                            continue;
-                        }
-                    };
-                    if let Some(generated_text) = json_response["result"]["alternatives"][0]["message"]["text"].as_str() {
-                        let resp_chars: Vec<char> = generated_text.chars().collect();
+                match response {
+                    Ok(res) => {
+                        let response_text = res["result"]["alternatives"][0]["message"]["text"]
+                            .as_str()
+                            .unwrap_or("Нет ответа от AI")
+                            .to_string();
+                        let resp_chars: Vec<char> = response_text.chars().collect();
                         for resp_chunk in resp_chars.chunks(4000) {
                             let part: String = resp_chunk.iter().collect();
-                            bot.send_message(chat_id, part)
-                            .await?;
+                            bot.send_message(chat_id, part).await?;
                         }
-                    } else {
-                        bot.send_message(chat_id, "Ошибка: нет ответа от AI")
-                        .parse_mode(teloxide::types::ParseMode::Html)
-                        .await?;
                     }
-                } else {
-                    let err_status = res.status();
-                    let err_body = res.text().await.unwrap_or_default();
-                    error!("Ошибка API: {}. Тело: {}", err_status, &err_body[..err_body.len().min(200)]);
-                    bot.send_message(chat_id, format!("Ошибка API: {}", err_status))
-                    .await?;
+                    Err(e) => {
+                        error!("Ошибка запроса к AI (урок {}/{}): {}", si, li, e);
+                        bot.send_message(chat_id, format!("Ошибка: {}", e)).await?;
+                    }
                 }
             }
             typing_task.abort();
@@ -367,7 +315,7 @@ async fn callback_handler(bot: Bot, q: CallbackQuery, cfg: Arc<Config>) -> Respo
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     dotenv().expect("Не удалось загрузить .env файл");
-    setup_logger()?;
+    logger::setup_logger()?;
 
     info!("—------------------------------");
     info!("Запускаем бота...");
