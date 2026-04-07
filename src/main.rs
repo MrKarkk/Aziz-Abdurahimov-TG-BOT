@@ -22,6 +22,7 @@ struct Config {
     github_link: String,
     site_link: String,
     verified: HashSet<u64>,
+    schedule_chat_id: i64,
 }
 
 enum Command {
@@ -45,7 +46,7 @@ fn setup_logger() -> Result<(), fern::InitError> {
     fern::Dispatch::new()
         .format(move |out, message, _record| {
             out.finish(format_args!(
-                "[{}][] {}",
+                "[{}] {}",
                 chrono::Utc::now().format("%Y-%m-%d %H:%M:%S"),
                 message
             ))
@@ -411,11 +412,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .split(',')
             .filter_map(|s| s.trim().parse().ok())
             .collect(),
+        schedule_chat_id: env::var("SCHEDULE_CHAT_ID")
+            .unwrap_or_else(|_| {
+                error!("SCHEDULE_CHAT_ID не найден в .env");
+                "5870295662".to_string()
+            })
+            .parse()
+            .unwrap_or(5870295662),
     };
 
     let cfg = Arc::new(cfg);
     let cfg_msg = cfg.clone();
     let cfg_cb = cfg.clone();
+
+    tokio::spawn(schedule::tokio_cron_scheduler(bot.clone(), ChatId(cfg.schedule_chat_id)));
 
     let handler = dptree::entry()
         .branch(Update::filter_message().endpoint(move |bot: Bot, msg: Message| {

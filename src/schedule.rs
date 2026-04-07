@@ -1,5 +1,7 @@
 use chrono::Datelike;
 use chrono::offset::Local;
+use tokio_cron_scheduler::{Job, JobScheduler};
+use teloxide::{Bot, prelude::Requester, types::ChatId};
 
 
 const SCHEDULE_MONDAY: &str = "
@@ -67,4 +69,25 @@ pub fn get_all_schedules() -> String {
                 "Понедельник:\n{}\n\nВторник:\n{}\n\nСреда:\n{}\n\nЧетверг:\n{}\n\nПятница:\n{}",
                 SCHEDULE_MONDAY, SCHEDULE_TUESDAY, SCHEDULE_WEDNESDAY, SCHEDULE_THURSDAY, SCHEDULE_FRIDAY
         )
+}
+
+pub async fn tokio_cron_scheduler(bot: Bot, chat_id: ChatId) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let sched = JobScheduler::new().await?; // Создаем новый планировщик задач
+        sched.add(
+                Job::new_async("0 0 10, 12 * * *", move |_uuid, _l| {
+                        let bot = bot.clone();
+                        let chat_id = chat_id.clone();
+                        Box::pin(async move {
+                                let schedule = get_schedule(); // Получаем расписание на сегодня
+                                if let Err(e) = bot.send_message(chat_id, schedule).await {
+                                        eprintln!("Ошибка отправки расписания: {}", e);
+                                }
+                        }) // Код задачи, которая будет выполняться по расписанию
+                })? // Добавляем задачу, которая будет выполняться каждый день в 10:00 и 12:00
+        ).await?;
+        sched.start().await?;
+        // Держим планировщик живым
+        loop {
+                tokio::time::sleep(tokio::time::Duration::from_secs(3600)).await; // Спим час, чтобы не занимать ресурсы
+        }
 }
